@@ -21,7 +21,10 @@ Police cars driving around the city watch the road. If one sees you speeding
 or driving through a red light, it waits until you've driven past it, then puts
 its lights and siren on and follows you. Pull over and stop: the police car
 parks behind you, the officer walks up to your window and writes you a ticket,
-then drives on. Drive off instead and you're wanted.
+then drives on. Drive off instead and you're wanted. The fine comes out of your
+cash.
+
+Police pull over other drivers they see speeding too.
 
 The game has few police cars on the road, so Sorry Officer! adds some: extra
 patrols drive around near you, and you can choose how many. It's a single Luau
@@ -30,7 +33,9 @@ script for [VISE](https://github.com/letilav0/VISE).
 ## Install
 
 You need GTA VI **1.0.2.1** on PC and
-[VISE](https://github.com/letilav0/VISE) **v0.4.0** or newer.
+[VISE](https://github.com/letilav0/VISE) **v0.4.0** or newer. Paying the
+ticket needs VISE **v0.5.2** or newer; with an older VISE you get the ticket
+but keep your money.
 
 1. Install VISE into your game folder by following its README.
 2. Download `sorryofficer.luau` from the
@@ -58,11 +63,13 @@ limit (`wanted_over_mph`) skips the stop: you're wanted straight away.
 2. Stop within 35 seconds. The police car pulls in about 9 m behind your car.
 3. The officer gets out, walks to your window and writes a **ticket** listing
    what you did and the fine: $75 to $450 for speeding (by how far over),
-   $200 for a red light.
-4. The officer gets back in and drives on.
+   $200 for a red light. The fine is taken from your cash, and from your bank
+   when your cash isn't enough (`pay_tickets`).
+4. The officer gets back in and drives on. Once you have the ticket you may
+   drive on too.
 
-Don't stop, get away from the police car, or drive off while the officer is
-out, and you get the wanted level set by `wanted_if_you_drive_off`. If the
+Don't stop, get away from the police car, or drive off before you have the
+ticket, and you get the wanted level set by `wanted_if_you_drive_off`. If the
 game itself makes you wanted during a stop, its own police take over.
 
 Nothing happens while you're already wanted, driving a police car, or on duty
@@ -78,6 +85,14 @@ and a new one comes in somewhere near you. No new patrols are made while you're
 wanted or on duty in viDuty. Set `extra_patrols = 0` for only the game's own
 police.
 
+## Other drivers
+
+Police near you pull over other drivers they see speeding, at most one every
+`pull_over_others_every_s` seconds (and not every speeder they see). The driver
+pulls in to the side of the road, the police car parks behind with its lights
+on, and the officer walks up to the driver's window, then both drive on. Set
+`pull_over_others_every_s = 0` to turn this off.
+
 ## Settings
 
 At the top of `sorryofficer.luau`:
@@ -92,14 +107,16 @@ At the top of `sorryofficer.luau`:
 | `wanted_if_you_drive_off` | `2` | the wanted level for driving off; `0` lets you get away |
 | `wanted_over_mph` | `60` | this far over the limit, you're wanted at once; `0` never |
 | `extra_patrols` | `4` | extra police patrols kept driving around near you; `0` for only the game's own |
+| `pay_tickets` | `true` | the fine is taken from your cash (then your bank); `false` keeps your money |
+| `pull_over_others_every_s` | `90` | police pull over another speeding driver at most this often, in seconds; `0` never |
 
 Change a value and save the file: VISE reloads the script at once.
 
 ## In `vise.log`
 
 Lines start with `sorryofficer: `: what a police car saw, each stop and what
-it was for, where the police car parked, the ticket, how the stop ended, and
-the extra patrols coming and going.
+it was for, where the police car parked, the ticket and what you paid, how the
+stop ended, other drivers pulled over, and the extra patrols coming and going.
 
 ## License
 

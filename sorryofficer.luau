@@ -16,6 +16,13 @@
 -- A police car has to be near enough to see it. Nothing happens while you're
 -- wanted already, driving a police car, or on duty in viDuty.
 --
+-- The ticket is paid from your cash, and from your bank when your cash isn't
+-- enough (pay_tickets below).
+--
+-- Police near you pull over other drivers they see speeding too: the driver
+-- pulls in to the side of the road, the police car parks behind, and the
+-- officer walks up to the driver's window, then both drive on.
+--
 -- The game has few police cars on the road, so this adds some: extra police
 -- patrols drive around near you (extra_patrols below; 0 for none). Each is a
 -- police car with one officer, put on a road out of sight and left to drive
@@ -46,6 +53,14 @@ local SETTINGS = {
 	-- Extra police patrols kept driving around near you (the game has few).
 	-- 0: only the game's own police cars.
 	extra_patrols = 4,
+
+	-- Take the ticket's money from your cash (then your bank). false: you get
+	-- the ticket but keep your money.
+	pay_tickets = true,
+
+	-- Police near you pull over other drivers who speed, at most one every
+	-- this many seconds. 0: never.
+	pull_over_others_every_s = 90,
 }
 
 local function log(m: string)
@@ -78,6 +93,8 @@ local SEE_M = num("police_see_m", 60, 10, 200)
 local WANTED = math.floor(num("wanted_if_you_drive_off", 2, 0, 5))
 local EXTREME = num("wanted_over_mph", 60, 0, 200) / MPH -- m/s, 0 = never
 local PATROLS = math.floor(num("extra_patrols", 4, 0, 12))
+local PAY = flag("pay_tickets", true)
+local OTHERS_EVERY = num("pull_over_others_every_s", 90, 0, 3600) -- 0 = never
 
 local POLL_S = 0.25
 local SPEED_HOLD_S = 2.0 -- speeding this long counts
@@ -116,6 +133,18 @@ local LET_GO_M = 420.0 -- a patrol this far away is let go
 local SPAWN_EVERY_S = 4.0 -- at most one new patrol this often
 local FIND_M = 12.0 -- a new car or officer is looked for this close to where it was asked
 local MAKE_POLLS = 24 -- a step that hasn't worked in this many polls: given up
+-- The player's money buckets (VISE::_ADD_CASH).
+local WALLET, BANK = 0x96F2DE61, 0x545AA73A
+-- Other drivers pulled over.
+local OTHER_FIRST_S = 30.0 -- the first look, this long after the script starts
+local OTHER_LOOK_S = 1.0 -- police near you look this often
+local OTHER_NEAR_M = 150.0 -- police cars this near you watch other drivers
+local OTHER_SEE_M = 45.0 -- a car this near ahead of a police car, going its way, is seen
+local OTHER_SLACK = 12 / MPH -- other drivers this far over the limit (m/s)
+local OTHER_CHANCE = 0.35 -- a seen speeder is pulled over this often
+local OTHER_FAR_M = 350.0 -- you this far from the stop: it's let go
+local OTHER_PULL_AHEAD_M, OTHER_PULL_SIDE_M, OTHER_PULL_V = 35.0, 3.0, 8.0
+local OTHER_TALK_S = 8.0 -- the officer at the other driver's window this long
 
 local function call(name: string, sig: string, ...: any): (boolean, ...any)
 	return pcall(vise.native.call, name, sig, ...)
@@ -219,6 +248,44 @@ local function say_speed(mps: number): string
 	return math.floor(mps * MPH + 0.5) .. " mph"
 end
 
+-- The ticket's money: from your cash, then your bank. Nil when VISE can't
+-- take money here (no VISE::_ADD_CASH, or the inventory isn't ready).
+local function take_from(bucket: number, want: number): number?
+	local ok, have = call("VISE::_ADD_CASH", "u32,i64->i64", bucket, 0)
+	if not ok or type(have) ~= "number" or have < 0 then
+		return nil
+	end
+	local take = math.min(have, want)
+	if take <= 0 then
+		return 0
+	end
+	local ok_take, left = call("VISE::_ADD_CASH", "u32,i64->i64", bucket, -take)
+	if not ok_take or type(left) ~= "number" or left < 0 then
+		return nil
+	end
+	return have - left
+end
+local function pay(total: number): string
+	if not PAY or total <= 0 then
+		return ""
+	end
+	local cash = take_from(WALLET, total)
+	if cash == nil then
+		log("ticket not paid: VISE couldn't take money")
+		return ""
+	end
+	local bank = 0
+	if (cash :: number) < total then
+		bank = take_from(BANK, total - (cash :: number)) or 0
+	end
+	local paid = (cash :: number) + bank
+	log(string.format("paid $%d: $%d cash, $%d bank", paid, cash :: number, bank))
+	if paid < total then
+		return string.format(" You could only pay $%d.", paid)
+	end
+	return if bank == 0 then " Paid from your cash." elseif cash == 0 then " Paid from your bank." else " Paid from your cash and bank."
+end
+
 -- viDuty tells every script when you go on or off duty.
 local on_duty = false
 vise.events.on("police.duty", function(p: any)
@@ -293,6 +360,9 @@ local function set_state(s: string)
 	state, state_t = s, 0
 end
 
+-- The police car pulling over another driver, if any (set further down).
+local other_cop: string? = nil
+
 -- The police car nearest to you that can see you, or nil.
 local function watching_cop(me: string, mine: string): Cop?
 	local x, y, z = position(me)
@@ -301,7 +371,7 @@ local function watching_cop(me: string, mine: string): Cop?
 	end
 	local best: Cop?, best_d = nil, math.huge
 	for _, car in cars_near(x :: number, y :: number, z :: number, SEE_M) do
-		if car ~= mine and is_police_car(car) then
+		if car ~= mine and car ~= other_cop and is_police_car(car) then
 			local d = driver_of(car)
 			if d ~= nil and d ~= me then
 				local dist = distance(car, me)
@@ -668,6 +738,186 @@ local function patrols(me: string, dt: number, busy: string?)
 	end
 end
 
+-- Other drivers pulled over ----------------------------------------------
+
+type Other = { cop: Cop, car: string, driver: string, state: string, t: number }
+local other: Other? = nil
+local other_wait = OTHER_FIRST_S
+local other_look = 0
+
+local function drive_to(driver: string, car: string, x: number, y: number, z: number, v: number, stop_m: number)
+	call("TASK::TASK_VEHICLE_DRIVE_TO_COORD", "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, x, y, z, v, 0, 0,
+		PARK_FLAGS, stop_m, PARK_CLOSE_M + 10)
+end
+
+local function end_other(why: string)
+	local o = other
+	if o == nil then
+		return
+	end
+	other, other_cop = nil, nil
+	release(o.cop)
+	if valid(o.car) then
+		call("VEHICLE::STOP_BRINGING_VEHICLE_TO_HALT", "h->", o.car)
+	end
+	if valid(o.driver) then
+		call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o.driver, false)
+		if valid(o.car) then
+			call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", o.driver, o.car, WANDER_V, WANDER_FLAGS, false)
+		end
+	end
+	other_wait = OTHERS_EVERY
+	log("other driver's stop over: " .. why)
+end
+
+-- A driver speeding ahead of a police car near you, going its way; nil when
+-- there is none, or the police let this one go.
+local function find_other(me: string, mine: string?): Other?
+	local x, y, z = position(me)
+	if x == nil then
+		return nil
+	end
+	local player_cop = if cop ~= nil then (cop :: Cop).car elseif pending ~= nil then (pending :: Pending).cop.car else nil
+	for _, pcar in cars_near(x :: number, y :: number, z :: number, OTHER_NEAR_M) do
+		if pcar ~= mine and pcar ~= player_cop and is_police_car(pcar) and speed(pcar) > 3 then
+			local pd = driver_of(pcar)
+			local ph = heading(pcar)
+			local cx, cy, cz = position(pcar)
+			local fx, fy = forward(pcar)
+			if pd ~= nil and pd ~= me and ph ~= nil and cx ~= nil and fx ~= nil then
+				for _, car in cars_near(cx :: number, cy :: number, cz :: number, OTHER_SEE_M) do
+					if car ~= pcar and car ~= mine and not is_police_car(car) then
+						local d = driver_of(car)
+						local h = heading(car)
+						local ox, oy = position(car)
+						if d ~= nil and d ~= me and h ~= nil and ox ~= nil and angle_between(h :: number, ph :: number) < 30 then
+							local ahead = ((ox :: number) - (cx :: number)) * (fx :: number) + ((oy :: number) - (cy :: number)) * (fy :: number)
+							local ok, limit = call("VEHICLE::_GET_SEGMENT_SPEED_LIMIT_FOR_VEHICLE", "h,b->f32", car, false)
+							local v = speed(car)
+							if ahead > 6 and ok and type(limit) == "number" and limit >= 2 and limit <= 60 and v > limit + OTHER_SLACK then
+								if math.random() >= OTHER_CHANCE then
+									other_wait = OTHERS_EVERY / 3 -- let go this time
+									return nil
+								end
+								log(string.format("police pull over another driver: %s in a %s zone, %.0f m from you",
+									say_speed(v), say_speed(limit), distance(car, me)))
+								return { cop = { car = pcar, driver = pd :: string }, car = car, driver = d :: string, state = "follow", t = 0 }
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function set_other(o: Other, s: string)
+	o.state, o.t = s, 0
+end
+
+-- One step of another driver's stop a poll.
+local function run_other(me: string, dt: number)
+	local o = other :: Other
+	o.t += dt
+	local c = o.cop
+	if not valid(c.car) or not valid(c.driver) or not valid(o.car) or not valid(o.driver) then
+		end_other("someone is gone")
+		return
+	end
+	local _, cop_dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", c.driver)
+	local _, driver_dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", o.driver)
+	if cop_dead == true or driver_dead == true then
+		end_other("someone is down")
+		return
+	end
+	if distance(o.car, me) > OTHER_FAR_M or wanted_level(me) > 0 or on_duty then
+		end_other("left behind")
+		return
+	end
+	if o.state == "follow" then
+		if o.t <= dt then
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", c.driver, true)
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", o.driver, true)
+			lights(c.car, true)
+			call("TASK::TASK_VEHICLE_FOLLOW", "h,h,h,f32,i32,i32,b->", c.driver, c.car, o.car, FOLLOW_V, FOLLOW_FLAGS, FOLLOW_GAP_M, false)
+		end
+		if o.t >= 3 then
+			-- The driver pulls in to the side of the road ahead.
+			local x, y, z = position(o.car)
+			local fx, fy = forward(o.car)
+			if x == nil or fx == nil then
+				end_other("lost the car")
+				return
+			end
+			drive_to(o.driver, o.car, (x :: number) + (fx :: number) * OTHER_PULL_AHEAD_M + (fy :: number) * OTHER_PULL_SIDE_M,
+				(y :: number) + (fy :: number) * OTHER_PULL_AHEAD_M - (fx :: number) * OTHER_PULL_SIDE_M, z :: number, OTHER_PULL_V, PARK_STOP_M)
+			set_other(o, "pull")
+		end
+	elseif o.state == "pull" then
+		if (o.t > 3 and speed(o.car) < STOPPED_V) or o.t > 20 then
+			call("VEHICLE::_BRING_VEHICLE_TO_HALT_MS", "h,f32,i32,b,b->", o.car, 2.0, -1, false, false)
+			local x, y, z = position(o.car)
+			local fx, fy = forward(o.car)
+			if x == nil or fx == nil then
+				end_other("lost the car")
+				return
+			end
+			drive_to(c.driver, c.car, (x :: number) - (fx :: number) * PARK_BACK_M, (y :: number) - (fy :: number) * PARK_BACK_M,
+				z :: number, PARK_CLOSE_V, PARK_STOP_M)
+			set_other(o, "park")
+		end
+	elseif o.state == "park" then
+		local d = distance(c.car, o.car)
+		if (d < PARK_BACK_M + PARK_THERE_M and speed(c.car) < STOPPED_V and o.t > 2) or o.t > PARK_GIVE_UP_S then
+			call("VEHICLE::_BRING_VEHICLE_TO_HALT_MS", "h,f32,i32,b,b->", c.car, 2.0, -1, false, false)
+			set_other(o, "halt")
+		end
+	elseif o.state == "halt" then
+		if speed(c.car) < STOPPED_V or o.t > 8 then
+			call("TASK::TASK_LEAVE_VEHICLE", "h,h,i32,h,u64,i32->", c.driver, c.car, 0, string.rep("\0", 16), 0, 0)
+			set_other(o, "walk")
+		end
+	elseif o.state == "walk" then
+		if o.t > 1.5 and o.t - dt <= 1.5 then
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", c.driver, o.driver, -1, 1.5, 1.0)
+		end
+		if (o.t > 1.5 and distance(c.driver, o.driver) < WINDOW_M + 0.5) or o.t > WALK_GIVE_UP_S then
+			set_other(o, "talk")
+		end
+	elseif o.state == "talk" then
+		if o.t > OTHER_TALK_S then
+			call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", c.driver, c.car, ENTER_WARP_MS, -1, 1.0, 0)
+			set_other(o, "back")
+		end
+	elseif o.state == "back" then
+		if driver_of(c.car) == c.driver or o.t > 25 then
+			end_other("done")
+		end
+	end
+end
+
+local function others(me: string, mine: string?, dt: number)
+	if other ~= nil then
+		run_other(me, dt)
+		return
+	end
+	if OTHERS_EVERY <= 0 or on_duty or wanted_level(me) > 0 then
+		return
+	end
+	other_wait -= dt
+	other_look -= dt
+	if other_wait > 0 or other_look > 0 then
+		return
+	end
+	other_look = OTHER_LOOK_S
+	local o = find_other(me, mine)
+	if o ~= nil then
+		other = o
+		other_cop = o.cop.car
+	end
+end
+
 local function tick(dt: number)
 	if cooldown > 0 then
 		cooldown -= dt
@@ -693,6 +943,7 @@ local function tick(dt: number)
 	end
 	local ok_car, mine = call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me, false)
 	local driving = ok_car and valid(mine) and driver_of(mine) == me
+	others(me, if ok_car and valid(mine) then mine else nil, dt)
 
 	if state == "watch" then
 		if not driving or on_duty or cooldown > 0 or is_police_car(mine) or wanted_level(me) > 0 then
@@ -822,6 +1073,12 @@ local function tick(dt: number)
 	-- From here you've stopped: driving away is driving off.
 	local x, y = position(me)
 	local moved = if x ~= nil then math.sqrt(((x :: number) - stop_x) ^ 2 + ((y :: number) - stop_y) ^ 2) else 0
+	if moved > DRIVE_OFF_M and (state == "ticket" or state == "leave") then
+		-- The ticket is written: you may drive on while the officer walks back.
+		release(c)
+		finish("ticket written, you drove on")
+		return
+	end
 	if moved > DRIVE_OFF_M then
 		log(string.format("you moved %.0f m from where you stopped (%s, %.1f m/s); %s",
 			moved, if driving then "in the car" else "on foot", if driving then speed(mine) else speed(me), what))
@@ -859,8 +1116,8 @@ local function tick(dt: number)
 				total += o.fine
 				table.insert(lines, o.what .. " ($" .. o.fine .. ")")
 			end
-			notice("big", "TICKET $" .. total, table.concat(lines, ", "), 7)
 			log("ticket $" .. total .. ": " .. table.concat(lines, ", "))
+			notice("big", "TICKET $" .. total, table.concat(lines, ", ") .. "." .. pay(total), 7)
 			set_state("ticket")
 		end
 	elseif state == "ticket" then
@@ -895,6 +1152,7 @@ vise.on_unload(function(why: string)
 	end
 	if why ~= "shutdown" then
 		law_quiet(nil, false)
+		end_other("script unloaded")
 	end
 end)
 
